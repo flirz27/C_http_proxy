@@ -1,0 +1,14 @@
+*.o
+*.a
+*.so
+*.out
+*.log
+
+.build/
+build/
+bin/
+
+/proxy/proxy
+
+.vscode/
+
