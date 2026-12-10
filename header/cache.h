@@ -39,6 +39,7 @@ typedef struct CacheEntry
 typedef struct Cache
 {
     cache_entry_t* first;
+    cache_entry_t* retired;
     cache_block_t* free_blocks;
     size_t free_block_count;
     size_t allocated_memory;
@@ -51,6 +52,9 @@ typedef struct Cache
     pthread_cond_t memory_needed;
     pthread_cond_t memory_available;
     int stopping;
+    int gc_requested;
+    int memory_error;
+    int monitor_started;
 } cache_t;
 
 cache_t* cache_init(size_t max_memory, size_t max_entry_size);
