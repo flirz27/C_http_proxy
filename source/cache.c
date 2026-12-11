@@ -11,8 +11,10 @@
 #include <string.h>
 
 static void request_gc(cache_t* cache){
+    pthread_mutex_lock(&cache->memory_lock);
     cache->gc_requested = 1;
     pthread_cond_signal(&cache->memory_needed);
+    pthread_mutex_unlock(&cache->memory_lock);
 }
 
 static void retire_entry(cache_t* cache, cache_entry_t** link){
@@ -21,7 +23,50 @@ static void retire_entry(cache_t* cache, cache_entry_t** link){
     entry->cacheable = 0;
     entry->next = cache->retired;
     cache->retired = entry;
-    request_gc(cache);
+}
+
+static cache_block_t* take_block(cache_t* cache){
+    pthread_mutex_lock(&cache->memory_lock);
+    while(!cache->free_blocks && !atomic_load(&cache->stopping) && !cache->memory_error){
+        cache->requested_memory = CACHE_BLOCK_SIZE;
+        cache->gc_requested = 1;
+        pthread_cond_signal(&cache->memory_needed);
+        int error = pthread_cond_wait(&cache->memory_available, &cache->memory_lock);
+        if(error){
+            pthread_mutex_unlock(&cache->memory_lock);
+            errno = error;
+            return NULL;
+        }
+    }
+    if(atomic_load(&cache->stopping) || !cache->free_blocks){
+        int error = atomic_load(&cache->stopping) ? ECANCELED : cache->memory_error;
+        pthread_mutex_unlock(&cache->memory_lock);
+        errno = error;
+        return NULL;
+    }
+
+    cache_block_t* block = cache->free_blocks;
+    cache->free_blocks = block->next;
+    cache->free_block_count--;
+    cache->gc_requested = 1;
+    pthread_cond_signal(&cache->memory_needed);
+    pthread_mutex_unlock(&cache->memory_lock);
+    block->size = 0;
+    block->next = NULL;
+    return block;
+}
+
+static void return_block(cache_t* cache, cache_block_t* block){
+    pthread_mutex_lock(&cache->memory_lock);
+    block->next = cache->free_blocks;
+    cache->free_blocks = block;
+    cache->free_block_count++;
+    cache->memory_error = 0;
+    cache->requested_memory = 0;
+    cache->gc_requested = 1;
+    pthread_cond_signal(&cache->memory_needed);
+    pthread_cond_broadcast(&cache->memory_available);
+    pthread_mutex_unlock(&cache->memory_lock);
 }
 
 static void fail_entry(cache_entry_t* entry, int error_code){
@@ -90,6 +135,7 @@ cache_t* cache_init(size_t max_memory, size_t max_entry_size){
     }
     cache->max_memory = max_memory;
     cache->max_entry_size = max_entry_size;
+    atomic_init(&cache->stopping, 0);
 
     int error = pthread_mutex_init(&cache->lock, NULL);
     if(error){
@@ -97,8 +143,16 @@ cache_t* cache_init(size_t max_memory, size_t max_entry_size){
         errno = error;
         return NULL;
     }
+    error = pthread_mutex_init(&cache->memory_lock, NULL);
+    if(error){
+        pthread_mutex_destroy(&cache->lock);
+        free(cache);
+        errno = error;
+        return NULL;
+    }
     error = pthread_cond_init(&cache->memory_needed, NULL);
     if(error){
+        pthread_mutex_destroy(&cache->memory_lock);
         pthread_mutex_destroy(&cache->lock);
         free(cache);
         errno = error;
@@ -107,6 +161,7 @@ cache_t* cache_init(size_t max_memory, size_t max_entry_size){
     error = pthread_cond_init(&cache->memory_available, NULL);
     if(error){
         pthread_cond_destroy(&cache->memory_needed);
+        pthread_mutex_destroy(&cache->memory_lock);
         pthread_mutex_destroy(&cache->lock);
         free(cache);
         errno = error;
@@ -116,6 +171,7 @@ cache_t* cache_init(size_t max_memory, size_t max_entry_size){
         error = errno;
         pthread_cond_destroy(&cache->memory_available);
         pthread_cond_destroy(&cache->memory_needed);
+        pthread_mutex_destroy(&cache->memory_lock);
         pthread_mutex_destroy(&cache->lock);
         free(cache);
         errno = error;
@@ -129,8 +185,12 @@ void cache_stop(cache_t* cache){
         return;
     }
 
+    atomic_store(&cache->stopping, 1);
+    pthread_mutex_lock(&cache->memory_lock);
+    pthread_cond_broadcast(&cache->memory_needed);
+    pthread_cond_broadcast(&cache->memory_available);
+    pthread_mutex_unlock(&cache->memory_lock);
     pthread_mutex_lock(&cache->lock);
-    cache->stopping = 1;
     cache_entry_t* lists[] = {cache->first, cache->retired};
     for(size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++){
         for(cache_entry_t* entry = lists[i]; entry; entry = entry->next){
@@ -139,8 +199,6 @@ void cache_stop(cache_t* cache){
             pthread_mutex_unlock(&entry->lock);
         }
     }
-    pthread_cond_broadcast(&cache->memory_needed);
-    pthread_cond_broadcast(&cache->memory_available);
     pthread_mutex_unlock(&cache->lock);
 }
 
@@ -181,6 +239,7 @@ void cache_destroy(cache_t* cache){
     }
     pthread_cond_destroy(&cache->memory_available);
     pthread_cond_destroy(&cache->memory_needed);
+    pthread_mutex_destroy(&cache->memory_lock);
     pthread_mutex_destroy(&cache->lock);
     free(cache);
 }
@@ -195,12 +254,13 @@ cache_entry_t* cache_get_or_create(cache_t* cache, const char* key, int* created
     }
 
     pthread_mutex_lock(&cache->lock);
-    if(cache->stopping){
+    if(atomic_load(&cache->stopping)){
         pthread_mutex_unlock(&cache->lock);
         errno = ECANCELED;
         return NULL;
     }
 
+    int retired = 0;
     cache_entry_t** link = &cache->first;
     while(*link){
         cache_entry_t* entry = *link;
@@ -214,6 +274,7 @@ cache_entry_t* cache_get_or_create(cache_t* cache, const char* key, int* created
         pthread_mutex_unlock(&entry->lock);
         if(failed){
             retire_entry(cache, link);
+            retired = 1;
             break;
         }
         if(entry->ref_count == SIZE_MAX){
@@ -229,7 +290,12 @@ cache_entry_t* cache_get_or_create(cache_t* cache, const char* key, int* created
 
     cache_entry_t* entry = create_entry(key);
     if(!entry){
+        int error = errno;
         pthread_mutex_unlock(&cache->lock);
+        if(retired){
+            request_gc(cache);
+        }
+        errno = error;
         return NULL;
     }
     entry->last_used = ++cache->access_count;
@@ -237,6 +303,9 @@ cache_entry_t* cache_get_or_create(cache_t* cache, const char* key, int* created
     cache->first = entry;
     *created = 1;
     pthread_mutex_unlock(&cache->lock);
+    if(retired){
+        request_gc(cache);
+    }
     return entry;
 }
 
@@ -269,7 +338,8 @@ void cache_entry_release(cache_t* cache, cache_entry_t* entry){
         return;
     }
     entry->ref_count--;
-    if(!entry->ref_count){
+    int released = !entry->ref_count;
+    if(released){
         pthread_mutex_lock(&entry->lock);
         fail_entry(entry, ECANCELED);
         int failed = entry->state == CACHE_FAILED;
@@ -284,10 +354,11 @@ void cache_entry_release(cache_t* cache, cache_entry_t* entry){
                 retire_entry(cache, link);
             }
         }
+    }
+    pthread_mutex_unlock(&cache->lock);
+    if(released){
         request_gc(cache);
     }
-    pthread_cond_broadcast(&cache->memory_available);
-    pthread_mutex_unlock(&cache->lock);
 }
 
 void cache_entry_set_cacheable(cache_t* cache, cache_entry_t* entry, int cacheable){
@@ -296,6 +367,7 @@ void cache_entry_set_cacheable(cache_t* cache, cache_entry_t* entry, int cacheab
         return;
     }
 
+    int retired = 0;
     pthread_mutex_lock(&cache->lock);
     if(!cacheable && entry->cacheable){
         cache_entry_t** link = &cache->first;
@@ -304,10 +376,11 @@ void cache_entry_set_cacheable(cache_t* cache, cache_entry_t* entry, int cacheab
         }
         if(*link){
             retire_entry(cache, link);
+            retired = 1;
         }
     }
     else if(cacheable && !entry->cacheable){
-        if(cache->stopping){
+        if(atomic_load(&cache->stopping)){
             pthread_mutex_unlock(&cache->lock);
             errno = ECANCELED;
             return;
@@ -332,6 +405,9 @@ void cache_entry_set_cacheable(cache_t* cache, cache_entry_t* entry, int cacheab
         }
     }
     pthread_mutex_unlock(&cache->lock);
+    if(retired){
+        request_gc(cache);
+    }
 }
 
 int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, size_t size){
@@ -342,10 +418,10 @@ int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, s
 
     size_t offset = 0;
     int error = 0;
-    pthread_mutex_lock(&cache->lock);
+    cache_block_t* spare = NULL;
     while(1){
         pthread_mutex_lock(&entry->lock);
-        if(cache->stopping){
+        if(atomic_load(&cache->stopping)){
             error = ECANCELED;
         }
         else if(entry->state != CACHE_LOADING){
@@ -367,40 +443,25 @@ int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, s
         }
 
         if(!entry->last || entry->last->size == CACHE_BLOCK_SIZE){
-            if(!cache->free_blocks){
-                if(cache->memory_error){
-                    error = cache->memory_error;
-                    fail_entry(entry, error);
-                    pthread_mutex_unlock(&entry->lock);
-                    break;
-                }
+            if(!spare){
                 pthread_mutex_unlock(&entry->lock);
-                cache->requested_memory = CACHE_BLOCK_SIZE;
-                request_gc(cache);
-                int result = pthread_cond_wait(&cache->memory_available, &cache->lock);
-                if(result){
-                    error = result;
-                    pthread_mutex_lock(&entry->lock);
-                    fail_entry(entry, error);
-                    pthread_mutex_unlock(&entry->lock);
+                spare = take_block(cache);
+                if(!spare){
+                    error = errno;
+                    cache_entry_fail(entry, error);
                     break;
                 }
                 continue;
             }
 
-            cache_block_t* block = cache->free_blocks;
-            cache->free_blocks = block->next;
-            cache->free_block_count--;
-            block->size = 0;
-            block->next = NULL;
             if(entry->last){
-                entry->last->next = block;
+                entry->last->next = spare;
             }
             else{
-                entry->first = block;
+                entry->first = spare;
             }
-            entry->last = block;
-            request_gc(cache);
+            entry->last = spare;
+            spare = NULL;
         }
 
         size_t count = CACHE_BLOCK_SIZE - entry->last->size;
@@ -413,10 +474,14 @@ int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, s
         offset += count;
         pthread_cond_broadcast(&entry->data_ready);
         pthread_mutex_unlock(&entry->lock);
-        pthread_mutex_unlock(&cache->lock);
-        pthread_mutex_lock(&cache->lock);
+        if(spare){
+            return_block(cache, spare);
+            spare = NULL;
+        }
     }
-    pthread_mutex_unlock(&cache->lock);
+    if(spare){
+        return_block(cache, spare);
+    }
 
     if(error){
         if(error == EFBIG){

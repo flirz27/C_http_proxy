@@ -2,6 +2,7 @@
 #define CACHE_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -49,9 +50,10 @@ typedef struct Cache
     unsigned long long access_count;
     pthread_t monitor_tid;
     pthread_mutex_t lock;
+    pthread_mutex_t memory_lock;
     pthread_cond_t memory_needed;
     pthread_cond_t memory_available;
-    int stopping;
+    atomic_int stopping;
     int gc_requested;
     int memory_error;
     int monitor_started;
