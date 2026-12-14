@@ -8,6 +8,31 @@
 #include <string.h>
 #include <unistd.h>
 
+static int send_request(fetcher_args_t* args){
+    proxy_t* proxy = args->proxy;
+    char* data = NULL;
+    size_t size = 0;
+    int result = -1;
+    int error;
+
+    if(http_build_request(&args->request, &data, &size) < 0){
+        goto done;
+    }
+    args->fd = net_connect(args->request.host, args->request.port,
+        proxy->stop_pipe[0], proxy->config.io_timeout_ms);
+    if(args->fd < 0){
+        goto done;
+    }
+    result = net_send_all(args->fd, data, size,
+        proxy->stop_pipe[0], proxy->config.io_timeout_ms);
+
+done:
+    error = errno;
+    free(data);
+    errno = error;
+    return result;
+}
+
 static int read_response(fetcher_args_t* args, http_response_t* response,
         char* buffer, size_t* received){
     size_t size = 0;
@@ -51,69 +76,54 @@ static int read_response(fetcher_args_t* args, http_response_t* response,
     }
 }
 
-static int load_response(fetcher_args_t* args){
+static int response_has_empty_body(const http_response_t* response){
+    return response->status_code == 204 || response->status_code == 205 ||
+        response->status_code == 304;
+}
+
+static int cache_response_headers(fetcher_args_t* args, const http_response_t* response){
     proxy_t* proxy = args->proxy;
-    char* request_data = NULL;
-    char* response_data = NULL;
-    char* buffer = NULL;
+    char* data = NULL;
     size_t size = 0;
-    http_response_t response = {0};
-    int error = 0;
+    int result = -1;
+    int error;
 
-    if(http_build_request(&args->request, &request_data, &size) < 0){
-        goto fail;
-    }
-    args->fd = net_connect(args->request.host, args->request.port,
-        proxy->stop_pipe[0], proxy->config.io_timeout_ms);
-    if(args->fd < 0){
-        goto fail;
-    }
-    if(net_send_all(args->fd, request_data, size,
-            proxy->stop_pipe[0], proxy->config.io_timeout_ms) < 0){
-        goto fail;
-    }
-    free(request_data);
-    request_data = NULL;
-
-    buffer = malloc(HTTP_MAX_HEADER_SIZE);
-    if(!buffer){
-        goto fail;
-    }
-    size_t received = 0;
-    if(read_response(args, &response, buffer, &received) < 0){
-        goto fail;
-    }
-    if(response.status_code != 200){
+    if(response->status_code != 200){
         cache_entry_set_cacheable(proxy->cache, args->entry, 0);
     }
-
-    int empty_body = response.status_code == 204 || response.status_code == 205 ||
-        response.status_code == 304;
-    int known_length = empty_body || response.has_content_length;
-    size_t remaining = empty_body ? 0 : response.content_length;
-    if(http_build_response(&response, &response_data, &size) < 0){
-        goto fail;
+    if(http_build_response(response, &data, &size) < 0){
+        goto done;
     }
     if(size > proxy->cache->max_entry_size ||
-            (known_length && remaining > proxy->cache->max_entry_size - size)){
+            (!response_has_empty_body(response) && response->has_content_length &&
+            response->content_length > proxy->cache->max_entry_size - size)){
         fprintf(stderr, "fetcher_routine: resource exceeds %zu bytes: %s\n",
             proxy->cache->max_entry_size, args->entry->key);
         errno = EFBIG;
-        goto fail;
+        goto done;
     }
-    if(cache_entry_append(proxy->cache, args->entry, response_data, size) < 0){
-        goto fail;
-    }
-    free(response_data);
-    response_data = NULL;
+    result = cache_entry_append(proxy->cache, args->entry, data, size);
 
-    size_t count = received - response.headers_size;
+done:
+    error = errno;
+    free(data);
+    errno = error;
+    return result;
+}
+
+static int load_response_body(fetcher_args_t* args, const http_response_t* response,
+        char* buffer, size_t received){
+    proxy_t* proxy = args->proxy;
+    int empty_body = response_has_empty_body(response);
+    int known_length = empty_body || response->has_content_length;
+    size_t remaining = empty_body ? 0 : response->content_length;
+    size_t count = received - response->headers_size;
     if(known_length && count > remaining){
         count = remaining;
     }
     if(count && cache_entry_append(proxy->cache, args->entry,
-            buffer + response.headers_size, count) < 0){
-        goto fail;
+            buffer + response->headers_size, count) < 0){
+        return -1;
     }
     if(known_length){
         remaining -= count;
@@ -127,36 +137,57 @@ static int load_response(fetcher_args_t* args){
         ssize_t result = net_recv(args->fd, buffer, capacity,
             proxy->stop_pipe[0], proxy->config.io_timeout_ms);
         if(result < 0){
-            goto fail;
+            return -1;
         }
         if(!result){
             if(known_length && remaining){
                 errno = EPROTO;
-                goto fail;
+                return -1;
             }
             break;
         }
         if(cache_entry_append(proxy->cache, args->entry, buffer, (size_t)result) < 0){
-            goto fail;
+            return -1;
         }
         if(known_length){
             remaining -= (size_t)result;
         }
     }
-
-    http_response_destroy(&response);
-    free(buffer);
-    cache_entry_complete(args->entry);
     return 0;
+}
 
-fail:
+static int load_response(fetcher_args_t* args){
+    char* buffer = NULL;
+    http_response_t response = {0};
+    size_t received = 0;
+    int result = -1;
+    int error;
+
+    if(send_request(args) < 0){
+        goto done;
+    }
+    buffer = malloc(HTTP_MAX_HEADER_SIZE);
+    if(!buffer){
+        goto done;
+    }
+    if(read_response(args, &response, buffer, &received) < 0){
+        goto done;
+    }
+    if(cache_response_headers(args, &response) < 0){
+        goto done;
+    }
+    result = load_response_body(args, &response, buffer, received);
+
+done:
     error = errno ? errno : EIO;
     http_response_destroy(&response);
-    free(request_data);
-    free(response_data);
     free(buffer);
-    errno = error;
-    return -1;
+    if(result < 0){
+        errno = error;
+        return -1;
+    }
+    cache_entry_complete(args->entry);
+    return 0;
 }
 
 int fetcher_start(proxy_t* proxy, cache_entry_t* entry, const http_request_t* request){
