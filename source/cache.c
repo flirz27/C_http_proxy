@@ -410,6 +410,19 @@ void cache_entry_set_cacheable(cache_t* cache, cache_entry_t* entry, int cacheab
     }
 }
 
+static int append_error(cache_t* cache, cache_entry_t* entry, size_t size){
+    if(atomic_load(&cache->stopping)){
+        return ECANCELED;
+    }
+    if(entry->state != CACHE_LOADING){
+        return entry->state == CACHE_FAILED ? entry->error_code : EPIPE;
+    }
+    if(entry->size > cache->max_entry_size || size > cache->max_entry_size - entry->size){
+        return EFBIG;
+    }
+    return 0;
+}
+
 int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, size_t size){
     if(!cache || !entry || (!data && size)){
         errno = EINVAL;
@@ -419,65 +432,58 @@ int cache_entry_append(cache_t* cache, cache_entry_t* entry, const void* data, s
     size_t offset = 0;
     int error = 0;
     cache_block_t* spare = NULL;
-    while(1){
+    if(!size || atomic_load(&cache->stopping) || entry->size > cache->max_entry_size ||
+            size > cache->max_entry_size - entry->size){
         pthread_mutex_lock(&entry->lock);
-        if(atomic_load(&cache->stopping)){
-            error = ECANCELED;
+        error = append_error(cache, entry, size);
+        if(error){
+            fail_entry(entry, error);
         }
-        else if(entry->state != CACHE_LOADING){
-            error = entry->state == CACHE_FAILED ? entry->error_code : EPIPE;
-        }
-        else if(entry->size > cache->max_entry_size ||
-                size - offset > cache->max_entry_size - entry->size){
-            error = EFBIG;
+        pthread_mutex_unlock(&entry->lock);
+    }
+
+    while(!error && offset < size){
+        cache_block_t* block = entry->last;
+        size_t position = block ? block->size : 0;
+        if(!block || position == CACHE_BLOCK_SIZE){
+            spare = take_block(cache);
+            if(!spare){
+                error = errno;
+                cache_entry_fail(entry, error);
+                break;
+            }
+            block = spare;
+            position = 0;
         }
 
+        size_t count = CACHE_BLOCK_SIZE - position;
+        if(count > size - offset){
+            count = size - offset;
+        }
+        memcpy(block->data + position, (const char*)data + offset, count);
+
+        pthread_mutex_lock(&entry->lock);
+        error = append_error(cache, entry, size - offset);
         if(error){
             fail_entry(entry, error);
             pthread_mutex_unlock(&entry->lock);
             break;
         }
-        if(offset == size){
-            pthread_mutex_unlock(&entry->lock);
-            break;
-        }
-
-        if(!entry->last || entry->last->size == CACHE_BLOCK_SIZE){
-            if(!spare){
-                pthread_mutex_unlock(&entry->lock);
-                spare = take_block(cache);
-                if(!spare){
-                    error = errno;
-                    cache_entry_fail(entry, error);
-                    break;
-                }
-                continue;
-            }
-
+        if(block == spare){
             if(entry->last){
-                entry->last->next = spare;
+                entry->last->next = block;
             }
             else{
-                entry->first = spare;
+                entry->first = block;
             }
-            entry->last = spare;
+            entry->last = block;
             spare = NULL;
         }
-
-        size_t count = CACHE_BLOCK_SIZE - entry->last->size;
-        if(count > size - offset){
-            count = size - offset;
-        }
-        memcpy(entry->last->data + entry->last->size, (const char*)data + offset, count);
-        entry->last->size += count;
+        block->size = position + count;
         entry->size += count;
         offset += count;
         pthread_cond_broadcast(&entry->data_ready);
         pthread_mutex_unlock(&entry->lock);
-        if(spare){
-            return_block(cache, spare);
-            spare = NULL;
-        }
     }
     if(spare){
         return_block(cache, spare);
@@ -527,34 +533,24 @@ ssize_t cache_entry_read(cache_entry_t* entry, size_t* offset, void* data, size_
         return 0;
     }
 
-    size_t count = entry->size - *offset;
-    if(count > size){
-        count = size;
-    }
-    if(count > (size_t)SSIZE_MAX){
-        count = (size_t)SSIZE_MAX;
-    }
-
     cache_block_t* block = entry->first;
     size_t position = *offset;
     while(block && position >= block->size){
         position -= block->size;
         block = block->next;
     }
-    size_t copied = 0;
-    while(copied < count && block){
-        size_t part = block->size - position;
-        if(part > count - copied){
-            part = count - copied;
-        }
-        memcpy((char*)data + copied, block->data + position, part);
-        copied += part;
-        position = 0;
-        block = block->next;
+    size_t count = block->size - position;
+    if(count > size){
+        count = size;
     }
-    *offset += copied;
+    if(count > (size_t)SSIZE_MAX){
+        count = (size_t)SSIZE_MAX;
+    }
     pthread_mutex_unlock(&entry->lock);
-    return (ssize_t)copied;
+
+    memcpy(data, block->data + position, count);
+    *offset += count;
+    return (ssize_t)count;
 }
 
 void cache_entry_complete(cache_entry_t* entry){

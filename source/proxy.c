@@ -45,6 +45,26 @@ static int prepare_pipe(int descriptors[2]){
     return 0;
 }
 
+static int wait_for_worker_completion(proxy_t* proxy, size_t finished){
+    int error = 0;
+    pthread_mutex_lock(&proxy->lock);
+    while(proxy->workers_finished == finished && proxy->active_threads > 1 &&
+            !atomic_load(&proxy->stopping))
+        {
+        error = pthread_cond_wait(&proxy->threads_finished, &proxy->lock);
+        if(error){
+            break;
+        }
+    }
+    int retry = proxy->workers_finished != finished;
+    pthread_mutex_unlock(&proxy->lock);
+    if(error){
+        errno = error;
+        return -1;
+    }
+    return retry;
+}
+
 void proxy_config_init(proxy_config_t* config){
     if(!config){
         return;
@@ -159,6 +179,7 @@ void proxy_worker_done(proxy_t* proxy){
         return;
     }
     proxy->active_threads--;
+    proxy->workers_finished++;
     pthread_cond_broadcast(&proxy->threads_finished);
     pthread_mutex_unlock(&proxy->lock);
 }
@@ -220,31 +241,28 @@ int proxy_run(proxy_t* proxy){
         }
 
         pthread_mutex_lock(&proxy->lock);
+        size_t finished = proxy->workers_finished;
+        pthread_mutex_unlock(&proxy->lock);
         int fd = accept(proxy->listen_fd, NULL, NULL);
         int accept_error = errno;
-        int wait_error = 0;
-        int retry = 0;
-        if(fd < 0 && (accept_error == EMFILE || accept_error == ENFILE) &&
-                proxy->active_threads > 1){
-            size_t active = proxy->active_threads;
-            while(proxy->active_threads >= active && !atomic_load(&proxy->stopping)){
-                wait_error = pthread_cond_wait(&proxy->threads_finished, &proxy->lock);
-                if(wait_error){
-                    break;
-                }
-            }
-            retry = !wait_error;
-        }
-        pthread_mutex_unlock(&proxy->lock);
         if(fd < 0){
             if(atomic_load(&proxy->stopping)){
                 break;
             }
-            if(wait_error){
-                error = wait_error;
-                break;
+            if(accept_error == EMFILE || accept_error == ENFILE){
+                int retry = wait_for_worker_completion(proxy, finished);
+                if(atomic_load(&proxy->stopping)){
+                    break;
+                }
+                if(retry < 0){
+                    error = errno;
+                    break;
+                }
+                if(retry){
+                    continue;
+                }
             }
-            if(retry || accept_error == EINTR || accept_error == EAGAIN ||
+            if(accept_error == EINTR || accept_error == EAGAIN ||
                     accept_error == EWOULDBLOCK || accept_error == ECONNABORTED ||
                     accept_error == EPROTO){
                 continue;

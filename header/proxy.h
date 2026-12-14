@@ -32,6 +32,7 @@ typedef struct Proxy
     int stop_pipe[2];
     atomic_int stopping;
     size_t active_threads;
+    size_t workers_finished;
     pthread_mutex_t lock;
     pthread_cond_t threads_finished;
 } proxy_t;
